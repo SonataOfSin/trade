@@ -22,7 +22,12 @@ export function AuditLedgerView({
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return entries.filter((entry) => {
-      if (filter === 'EXECUTED' && !['DRY_RUN_LOGGED', 'PAPER_EXECUTED', 'POSITION_CLOSED'].includes(entry.outcome)) {
+      if (
+        filter === 'EXECUTED' &&
+        !['DRY_RUN_LOGGED', 'PAPER_EXECUTED', 'POSITION_CLOSED', 'WATCHDOG_EXIT'].includes(
+          entry.outcome,
+        )
+      ) {
         return false;
       }
       if (filter === 'HOLD' && entry.outcome !== 'GEMINI_HOLD') return false;
@@ -98,6 +103,7 @@ export function AuditLedgerView({
         return 'text-[#10B981]';
       case 'GEMINI_HOLD':
       case 'POSITION_CLOSED':
+      case 'WATCHDOG_EXIT':
         return 'text-[#F59E0B]';
       case 'RISK_REJECTED':
       case 'API_ERROR':

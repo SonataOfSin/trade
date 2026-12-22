@@ -21,10 +21,13 @@ pip install -r requirements.txt
 # 3. Run deterministic pytest unit tests (no API keys required)
 pytest -v
 
-# 4. Configure paper credentials and run a safe dry-run scan
+# 4. Configure paper credentials (ALPACA_DATA_FEED=iex works on free paper accounts)
 cp .env.example .env
 # Edit .env with GEMINI_API_KEY, ALPACA_API_KEY, and ALPACA_SECRET_KEY
-python main.py --dry-run`;
+python main.py --dry-run
+
+# 5. Enforce SQLite-stored stop-loss & take-profit levels on open fractional positions
+python main.py --monitor --monitor-interval 60`;
 
 export function PythonStudioView({ config, watchlistTickers }: PythonStudioViewProps) {
   const files = useMemo(
@@ -110,19 +113,19 @@ export function PythonStudioView({ config, watchlistTickers }: PythonStudioViewP
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 text-xs text-[#94A3B8] leading-relaxed">
           <div>
             <div className="font-semibold text-[#F1F5F9] mb-1">1. Local Quantitative Pre-Filter</div>
-            Pulls 250+ daily OHLCV bars from Alpaca and verifies Close &gt; SMA 50 &gt; SMA 200, positive 20-day slope, ADX &ge; {config.adxMinThreshold}, abnormal RVOL or SMA 50 pullback, and fresh news—skipping Gemini on noisy setups.
+            Pulls 250+ daily OHLCV bars via Alpaca <code className="font-mono text-[#E2E8F0]">{config.alpacaDataFeed.toUpperCase()}</code> feed and verifies Close &gt; SMA 50 &gt; SMA 200, positive 20-day slope, ADX &ge; {config.adxMinThreshold}, RVOL or SMA 50 pullback, and fresh news.
           </div>
           <div>
-            <div className="font-semibold text-[#F1F5F9] mb-1">2. Sandboxed Gemini Debate</div>
-            Wraps scraped headlines in <code className="font-mono text-[#E2E8F0]">&lt;UNTRUSTED_MARKET_TEXT&gt;</code>, enforces an objective Bull vs. Bear debate defaulting to HOLD, and parses structured <code className="font-mono text-[#E2E8F0]">TradeDecision</code> Pydantic JSON.
+            <div className="font-semibold text-[#F1F5F9] mb-1">2. Public google-genai Debate</div>
+            Uses standard <code className="font-mono text-[#E2E8F0]">client.models.generate_content()</code> with Pydantic <code className="font-mono text-[#E2E8F0]">response_schema</code>, Bull vs. Bear debate defaulting to HOLD, and <code className="font-mono text-[#E2E8F0]">&lt;UNTRUSTED_MARKET_TEXT&gt;</code> isolation.
           </div>
           <div>
             <div className="font-semibold text-[#F1F5F9] mb-1">3. Deterministic Risk Gate</div>
-            Independently checks conviction &ge; {config.minConviction}, daily drawdown &lt; -{(config.maxDailyDrawdownPct * 100).toFixed(1)}%, {config.atrStopMultiplier}x ATR stops, &ge; {config.minRewardRiskRatio}:1 R:R, exposure caps, and fractional share sizing for $10+ accounts.
+            Verifies ticker-symbol match, conviction &ge; {config.minConviction}, long-only SELL closes (no shorting), $1.00 notional floor, {config.atrStopMultiplier}x ATR stops, &ge; {config.minRewardRiskRatio}:1 R:R, and -{(config.maxDailyDrawdownPct * 100).toFixed(1)}% drawdown kill-switch.
           </div>
           <div>
-            <div className="font-semibold text-[#F1F5F9] mb-1">4. Paper Broker &amp; SQLite Audit</div>
-            Routes whole-share approvals to Alpaca Paper <code className="font-mono text-[#E2E8F0]">OrderClass.BRACKET</code> (or fractional market with tracked SL/TP) and persists every snapshot, prompt, verdict, and order ID to <code className="font-mono text-[#E2E8F0]">audit_log.db</code>.
+            <div className="font-semibold text-[#F1F5F9] mb-1">4. Paper Broker &amp; --monitor Watchdog</div>
+            Submits whole-share <code className="font-mono text-[#E2E8F0]">OrderClass.BRACKET</code> or fractional entries logged to SQLite, where <code className="font-mono text-[#E2E8F0]">main.py --monitor</code> polls live prices and closes breached fractional SL/TP positions.
           </div>
         </div>
       </section>

@@ -230,8 +230,13 @@ async function startServer() {
         'none',
       ];
 
+      const emittedTicker =
+        typeof parsed.ticker === 'string' && parsed.ticker.trim()
+          ? parsed.ticker.trim().toUpperCase()
+          : '';
+
       const decision = {
-        ticker: cleanTicker,
+        ticker: emittedTicker,
         action: validActions.includes(parsed.action) ? parsed.action : 'HOLD',
         conviction: Number(conviction.toFixed(2)),
         bull_case: String(parsed.bull_case ?? '').trim(),

@@ -202,6 +202,31 @@ export function RiskSandbox({
               Dry-Run Mode (log orders without submitting)
             </label>
           </div>
+
+          <div className="pt-3 border-t border-[#1F2937] flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-medium text-[#F1F5F9]">Alpaca Historical Data Feed</div>
+              <div className="text-[11px] text-[#64748B] mt-0.5">
+                Defaults to IEX so free-tier paper accounts avoid 403 SIP errors
+              </div>
+            </div>
+            <div className="inline-flex rounded-md border border-[#1F2937] bg-[#090D16] p-0.5">
+              {(['iex', 'sip'] as const).map((feed) => (
+                <button
+                  key={feed}
+                  type="button"
+                  onClick={() => update('alpacaDataFeed', feed)}
+                  className={`rounded px-2.5 py-1 text-xs font-mono transition-colors whitespace-nowrap cursor-pointer ${
+                    config.alpacaDataFeed === feed
+                      ? 'bg-[#161F30] text-[#0EA5E9] font-medium'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {feed === 'iex' ? 'IEX (Free)' : 'SIP (Paid)'}
+                </button>
+              ))}
+            </div>
+          </div>
         </section>
 
         {/* ATR Sizing, R:R, Conviction & Pre-Filter Thresholds */}
@@ -399,7 +424,7 @@ export function RiskSandbox({
                   catalyst_type: 'guidance',
                   invalidation_condition: 'Close below stop',
                 };
-                const v = evaluateRiskGate(probeDecision, item.indicators, config, positions);
+                const v = evaluateRiskGate(probeDecision, item.indicators, config, positions, item.ticker);
 
                 return (
                   <tr key={item.ticker} className="hover:bg-[#161F30]/50">
@@ -414,9 +439,13 @@ export function RiskSandbox({
                     </td>
                     <td className="py-2.5 px-3 text-right text-[#F1F5F9]">${v.dollarRisk.toFixed(2)}</td>
                     <td className="py-2.5 px-3 text-[#94A3B8]">{v.orderStyle}</td>
-                    <td className="py-2.5 pl-3 pr-5 text-right">
+                    <td className="py-2.5 pl-3 pr-5 text-right" title={v.rejectionReasons.join(' · ')}>
                       <span className={v.approved ? 'text-[#10B981]' : 'text-[#EF4444]'}>
-                        {v.approved ? 'PASS' : 'BLOCKED'}
+                        {v.approved
+                          ? 'PASS'
+                          : v.notionalValue > 0 && v.notionalValue < 1
+                            ? '< $1 FLOOR'
+                            : 'BLOCKED'}
                       </span>
                     </td>
                   </tr>

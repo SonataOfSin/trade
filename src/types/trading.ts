@@ -81,11 +81,13 @@ export interface RiskConfig {
   rvolThreshold: number; // default 1.5
   paperMode: boolean; // default true
   dryRun: boolean; // default true
+  alpacaDataFeed: 'iex' | 'sip'; // default 'iex' for free paper accounts
   geminiModelPython: string; // default gemini-2.5-flash
 }
 
 export interface RiskVerdict {
   approved: boolean;
+  actionIntent: 'OPEN_LONG' | 'CLOSE_LONG' | 'NONE';
   rejectionReasons: string[];
   entryPrice: number;
   stopLossPrice: number;
@@ -138,6 +140,7 @@ export interface AuditEntry {
     | 'DRY_RUN_LOGGED'
     | 'PAPER_EXECUTED'
     | 'POSITION_CLOSED'
+    | 'WATCHDOG_EXIT'
     | 'API_ERROR';
   note: string;
 }

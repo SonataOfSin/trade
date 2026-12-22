@@ -24,6 +24,7 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   rvolThreshold: 1.5,
   paperMode: true,
   dryRun: true,
+  alpacaDataFeed: 'iex',
   geminiModelPython: 'gemini-2.5-flash',
 };
 
@@ -324,8 +325,12 @@ export function evaluateRiskGate(
   indicators: IndicatorSnapshot,
   config: RiskConfig,
   openPositions: PaperPosition[],
+  expectedTicker?: string,
 ): RiskVerdict {
   const rejectionReasons: string[] = [];
+  const targetTicker = (expectedTicker ?? decision.ticker).trim().toUpperCase();
+  const decisionTicker = decision.ticker.trim().toUpperCase();
+
   const entryPrice = indicators.close;
   const stopDistance = Number((indicators.atr14 * config.atrStopMultiplier).toFixed(4));
   const stopLossPrice = Number(Math.max(0.01, entryPrice - stopDistance).toFixed(2));
@@ -335,19 +340,76 @@ export function evaluateRiskGate(
     stopDistance > 0 ? Number(((takeProfitPrice - entryPrice) / stopDistance).toFixed(2)) : 0;
 
   const circuitBreakerTripped = config.dailyDrawdownPct / 100 >= config.maxDailyDrawdownPct;
-  if (circuitBreakerTripped) {
+  const existingPosition = openPositions.find((p) => p.ticker.toUpperCase() === targetTicker);
+
+  // 1. Ticker Integrity Guardrail
+  if (decisionTicker !== targetTicker) {
     rejectionReasons.push(
-      `Daily drawdown circuit breaker tripped (-${config.dailyDrawdownPct.toFixed(2)}% exceeds -${(config.maxDailyDrawdownPct * 100).toFixed(1)}% limit)`,
+      `Ticker mismatch: Gemini returned "${decisionTicker}" for requested symbol "${targetTicker}"`,
     );
   }
 
-  if (decision.action !== 'BUY') {
-    rejectionReasons.push(`Action is ${decision.action} (long-only entry gate requires BUY)`);
-  }
-
+  // 2. Conviction Gate
   if (decision.conviction < config.minConviction) {
     rejectionReasons.push(
       `Conviction ${decision.conviction.toFixed(2)} below deterministic threshold ${config.minConviction.toFixed(2)}`,
+    );
+  }
+
+  // 3. Long-Only SELL Guardrail: SELL strictly closes an existing owned long position; never short-sells
+  if (decision.action === 'SELL') {
+    if (!existingPosition) {
+      rejectionReasons.push(
+        `Long-only guardrail: cannot SELL unowned ticker ${targetTicker} (short selling disabled)`,
+      );
+      return {
+        approved: false,
+        actionIntent: 'NONE',
+        rejectionReasons,
+        entryPrice,
+        stopLossPrice,
+        takeProfitPrice,
+        stopDistance: Number(stopDistance.toFixed(2)),
+        rewardRiskRatio,
+        dollarRisk: 0,
+        shares: 0,
+        notionalValue: 0,
+        exposurePct: 0,
+        orderStyle: 'FRACTIONAL_MARKET',
+        circuitBreakerTripped,
+      };
+    }
+
+    const closeNotional = Number((existingPosition.shares * entryPrice).toFixed(2));
+    const closeExposurePct =
+      config.accountEquity > 0 ? (closeNotional / config.accountEquity) * 100 : 0;
+
+    return {
+      approved: rejectionReasons.length === 0,
+      actionIntent: rejectionReasons.length === 0 ? 'CLOSE_LONG' : 'NONE',
+      rejectionReasons,
+      entryPrice,
+      stopLossPrice: existingPosition.stopLossPrice,
+      takeProfitPrice: existingPosition.takeProfitPrice,
+      stopDistance: Number(stopDistance.toFixed(2)),
+      rewardRiskRatio,
+      dollarRisk: 0,
+      shares: existingPosition.shares,
+      notionalValue: closeNotional,
+      exposurePct: Number(closeExposurePct.toFixed(1)),
+      orderStyle: existingPosition.orderStyle,
+      circuitBreakerTripped,
+    };
+  }
+
+  if (decision.action !== 'BUY') {
+    rejectionReasons.push(`Action is ${decision.action} (no order triggered)`);
+  }
+
+  // 4. Hard Daily Drawdown Kill-Switch (blocks new BUY entries)
+  if (circuitBreakerTripped) {
+    rejectionReasons.push(
+      `Daily drawdown circuit breaker tripped (-${config.dailyDrawdownPct.toFixed(2)}% exceeds -${(config.maxDailyDrawdownPct * 100).toFixed(1)}% limit)`,
     );
   }
 
@@ -357,8 +419,8 @@ export function evaluateRiskGate(
     );
   }
 
-  if (openPositions.some((p) => p.ticker === decision.ticker)) {
-    rejectionReasons.push(`Existing open position already active in ${decision.ticker}`);
+  if (existingPosition) {
+    rejectionReasons.push(`Existing open position already active in ${targetTicker}`);
   }
 
   if (rewardRiskRatio < config.minRewardRiskRatio) {
@@ -383,20 +445,20 @@ export function evaluateRiskGate(
     shares = Math.floor(shares);
   }
 
+  const notionalValue = Number((shares * entryPrice).toFixed(2));
+  const dollarRisk = Number((shares * stopDistance).toFixed(2));
+  const exposurePct = config.accountEquity > 0 ? (notionalValue / config.accountEquity) * 100 : 0;
+
   if (shares <= 0) {
     rejectionReasons.push(
       config.allowFractional
         ? 'Calculated fractional share quantity is zero for current equity'
         : 'Account equity too small for 1 whole share within risk/exposure limits (enable fractional shares)',
     );
-  }
-
-  const notionalValue = Number((shares * entryPrice).toFixed(2));
-  const dollarRisk = Number((shares * stopDistance).toFixed(2));
-  const exposurePct = config.accountEquity > 0 ? (notionalValue / config.accountEquity) * 100 : 0;
-
-  if (notionalValue < 1 && shares > 0) {
-    rejectionReasons.push(`Order notional ($${notionalValue.toFixed(2)}) below $1.00 broker minimum`);
+  } else if (notionalValue < 1.0) {
+    rejectionReasons.push(
+      `Order notional ($${notionalValue.toFixed(2)}) is below Alpaca's $1.00 minimum order floor`,
+    );
   }
 
   const isWholeShare = Number.isInteger(shares) && shares >= 1;
@@ -404,8 +466,11 @@ export function evaluateRiskGate(
     ? 'BRACKET'
     : 'FRACTIONAL_MARKET';
 
+  const approved = rejectionReasons.length === 0;
+
   return {
-    approved: rejectionReasons.length === 0,
+    approved,
+    actionIntent: approved ? 'OPEN_LONG' : 'NONE',
     rejectionReasons,
     entryPrice,
     stopLossPrice,

@@ -67,9 +67,10 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('scanner');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const [config, setConfig] = useState<RiskConfig>(() =>
-    loadJson<RiskConfig>(STORAGE_KEYS.config, DEFAULT_RISK_CONFIG),
-  );
+  const [config, setConfig] = useState<RiskConfig>(() => ({
+    ...DEFAULT_RISK_CONFIG,
+    ...loadJson<Partial<RiskConfig>>(STORAGE_KEYS.config, {}),
+  }));
   const [positions, setPositions] = useState<PaperPosition[]>(() =>
     loadJson<PaperPosition[]>(STORAGE_KEYS.positions, []),
   );
@@ -78,7 +79,10 @@ export default function App() {
   );
 
   const [watchlist, setWatchlist] = useState<TickerProfile[]>(() =>
-    buildInitialWatchlist(loadJson<RiskConfig>(STORAGE_KEYS.config, DEFAULT_RISK_CONFIG)),
+    buildInitialWatchlist({
+      ...DEFAULT_RISK_CONFIG,
+      ...loadJson<Partial<RiskConfig>>(STORAGE_KEYS.config, {}),
+    }),
   );
   const [selectedTicker, setSelectedTicker] = useState<string>('NVDA');
 
@@ -87,6 +91,7 @@ export default function App() {
   const [loadingTicker, setLoadingTicker] = useState<string | null>(null);
   const [isScanningAll, setIsScanningAll] = useState(false);
   const [orderFeedback, setOrderFeedback] = useState<string | null>(null);
+  const [watchdogFeedback, setWatchdogFeedback] = useState<string | null>(null);
 
   // Sync persisted state to localStorage
   useEffect(() => {
@@ -167,8 +172,63 @@ export default function App() {
 
   const handleExecuteOrder = useCallback(
     (ticker: string, decision: TradeDecision, verdict: RiskVerdict) => {
-      if (!verdict.approved) return;
+      if (!verdict.approved || verdict.actionIntent === 'NONE') return;
       const modeLabel = config.dryRun ? 'DRY_RUN' : 'PAPER';
+
+      if (verdict.actionIntent === 'CLOSE_LONG') {
+        const orderId = `${config.dryRun ? 'DRYRUN-CLOSE' : 'ALPACA-CLOSE'}-${ticker}-${Math.random()
+          .toString(36)
+          .slice(2, 7)
+          .toUpperCase()}`;
+
+        const existing = positions.find((p) => p.ticker.toUpperCase() === ticker.toUpperCase());
+        if (!config.dryRun && existing) {
+          const pnl = (verdict.entryPrice - existing.entryPrice) * existing.shares;
+          const nextEquity = Math.max(10, Number((config.accountEquity + pnl).toFixed(2)));
+          const pnlPct = config.accountEquity > 0 ? (pnl / config.accountEquity) * 100 : 0;
+          const nextDrawdown =
+            pnlPct < 0
+              ? Number((config.dailyDrawdownPct + Math.abs(pnlPct)).toFixed(2))
+              : Math.max(0, Number((config.dailyDrawdownPct - pnlPct).toFixed(2)));
+
+          setPositions((prev) => prev.filter((p) => p.id !== existing.id));
+          setConfig((prev) => ({
+            ...prev,
+            accountEquity: nextEquity,
+            dailyDrawdownPct: nextDrawdown,
+          }));
+        }
+
+        const profile = watchlist.find((w) => w.ticker === ticker);
+        const analysis = analysisByTicker[ticker];
+        appendAudit({
+          id: `audit-${Date.now()}-${ticker}`,
+          timestamp: new Date().toISOString(),
+          ticker,
+          mode: modeLabel,
+          preFilterPassed: profile?.indicators.preFilterPassed ?? true,
+          filterSummary: 'Long-only SELL close',
+          closePrice: verdict.entryPrice,
+          adx14: profile?.indicators.adx14 ?? 0,
+          atr14: profile?.indicators.atr14 ?? 0,
+          relativeVolume: profile?.indicators.relativeVolume ?? 0,
+          sanitizedPrompt: analysis?.sanitizedPrompt ?? null,
+          decision,
+          riskVerdict: verdict,
+          orderId,
+          outcome: config.dryRun ? 'DRY_RUN_LOGGED' : 'POSITION_CLOSED',
+          note: `CLOSE_LONG ${verdict.shares} ${ticker} @ $${verdict.entryPrice.toFixed(2)} (long-only close_position)`,
+        });
+
+        setOrderFeedback(
+          config.dryRun
+            ? `Dry-Run long close logged (${orderId})`
+            : `Existing long position closed (${orderId})`,
+        );
+        setTimeout(() => setOrderFeedback(null), 4000);
+        return;
+      }
+
       const orderId = `${config.dryRun ? 'DRYRUN' : 'ALPACA'}-${ticker}-${Math.random()
         .toString(36)
         .slice(2, 8)
@@ -211,7 +271,7 @@ export default function App() {
         riskVerdict: verdict,
         orderId,
         outcome: config.dryRun ? 'DRY_RUN_LOGGED' : 'PAPER_EXECUTED',
-        note: `${verdict.orderStyle} BUY ${verdict.shares} sh @ $${verdict.entryPrice.toFixed(2)} (SL $${verdict.stopLossPrice.toFixed(2)} / TP $${verdict.takeProfitPrice.toFixed(2)})`,
+        note: `OPEN_LONG ${verdict.orderStyle} BUY ${verdict.shares} sh @ $${verdict.entryPrice.toFixed(2)} (SL $${verdict.stopLossPrice.toFixed(2)} / TP $${verdict.takeProfitPrice.toFixed(2)})`,
       });
 
       setOrderFeedback(
@@ -221,7 +281,7 @@ export default function App() {
       );
       setTimeout(() => setOrderFeedback(null), 4000);
     },
-    [analysisByTicker, appendAudit, config.dryRun, watchlist],
+    [analysisByTicker, appendAudit, config.accountEquity, config.dailyDrawdownPct, config.dryRun, positions, watchlist],
   );
 
   const handleAnalyzeTicker = useCallback(
@@ -300,7 +360,13 @@ export default function App() {
 
         setAnalysisByTicker((prev) => ({ ...prev, [ticker]: result }));
 
-        const verdict = evaluateRiskGate(result.decision, profile.indicators, config, positions);
+        const verdict = evaluateRiskGate(
+          result.decision,
+          profile.indicators,
+          config,
+          positions,
+          profile.ticker,
+        );
         const outcome: AuditEntry['outcome'] = verdict.approved
           ? config.dryRun
             ? 'DRY_RUN_LOGGED'
@@ -419,6 +485,80 @@ export default function App() {
       outcome: 'POSITION_CLOSED',
       note: `Closed ${pos.shares} ${pos.ticker} @ $${exitPrice.toFixed(2)} (${exitType}) · Realized P&L ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
     });
+  };
+
+  const handleUpdatePositionPrice = (id: string, nextPrice: number) => {
+    setPositions((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, currentPrice: Number(nextPrice.toFixed(2)) } : p)),
+    );
+  };
+
+  const handleRunWatchdogPoll = () => {
+    const fractional = positions.filter((p) => p.orderStyle === 'FRACTIONAL_MARKET');
+    if (fractional.length === 0) {
+      setWatchdogFeedback('[WATCHDOG] No open fractional positions to poll.');
+      return;
+    }
+
+    const breached = fractional.filter(
+      (p) => p.currentPrice <= p.stopLossPrice || p.currentPrice >= p.takeProfitPrice,
+    );
+
+    if (breached.length === 0) {
+      setWatchdogFeedback(
+        `[WATCHDOG] Polled ${fractional.length} fractional position(s) — all marks within SL/TP guardrails.`,
+      );
+      setTimeout(() => setWatchdogFeedback(null), 4500);
+      return;
+    }
+
+    let runningEquity = config.accountEquity;
+    let runningDd = config.dailyDrawdownPct;
+    const breachedIds = new Set<string>();
+
+    breached.forEach((pos) => {
+      breachedIds.add(pos.id);
+      const trigger = pos.currentPrice <= pos.stopLossPrice ? 'CLOSED_SL' : 'CLOSED_TP';
+      const pnl = (pos.currentPrice - pos.entryPrice) * pos.shares;
+      const pnlPct = runningEquity > 0 ? (pnl / runningEquity) * 100 : 0;
+      runningEquity = Math.max(10, Number((runningEquity + pnl).toFixed(2)));
+      runningDd =
+        pnlPct < 0
+          ? Number((runningDd + Math.abs(pnlPct)).toFixed(2))
+          : Math.max(0, Number((runningDd - pnlPct).toFixed(2)));
+
+      const closeId = `WATCHDOG-CLOSE-${pos.ticker}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+      appendAudit({
+        id: `audit-wd-${Date.now()}-${pos.ticker}`,
+        timestamp: new Date().toISOString(),
+        ticker: pos.ticker,
+        mode: 'PAPER',
+        preFilterPassed: true,
+        filterSummary: `Watchdog ${trigger}`,
+        closePrice: pos.currentPrice,
+        adx14: 0,
+        atr14: 0,
+        relativeVolume: 0,
+        sanitizedPrompt: null,
+        decision: null,
+        riskVerdict: null,
+        orderId: closeId,
+        outcome: 'WATCHDOG_EXIT',
+        note: `--monitor ${trigger} on ${pos.shares} ${pos.ticker} @ $${pos.currentPrice.toFixed(2)} (SL $${pos.stopLossPrice.toFixed(2)}, TP $${pos.takeProfitPrice.toFixed(2)}) · Realized P&L ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
+      });
+    });
+
+    setPositions((prev) => prev.filter((p) => !breachedIds.has(p.id)));
+    setConfig((prev) => ({
+      ...prev,
+      accountEquity: runningEquity,
+      dailyDrawdownPct: runningDd,
+    }));
+
+    setWatchdogFeedback(
+      `[WATCHDOG] Closed ${breached.length} breached fractional position(s) via market close_position and logged to Audit Ledger.`,
+    );
+    setTimeout(() => setWatchdogFeedback(null), 5000);
   };
 
   const handleResetPortfolio = () => {
@@ -628,6 +768,9 @@ export default function App() {
               positions={positions}
               config={config}
               onClosePosition={handleClosePosition}
+              onUpdatePositionPrice={handleUpdatePositionPrice}
+              onRunWatchdogPoll={handleRunWatchdogPoll}
+              watchdogFeedback={watchdogFeedback}
               onResetPortfolio={handleResetPortfolio}
               onNavigateScanner={() => setActiveTab('scanner')}
             />

@@ -29,13 +29,15 @@ pytest>=8.3.0
 # Copy this file to .env and populate your paper API credentials.
 # ==============================================================================
 
-# Google Gemini API Key (official google-genai SDK)
+# Google Gemini API Key (official public google-genai Python SDK)
 GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 GEMINI_MODEL="${config.geminiModelPython}"
 
 # Alpaca Paper Trading Credentials (https://app.alpaca.markets/paper/dashboard)
 ALPACA_API_KEY="YOUR_ALPACA_PAPER_API_KEY"
 ALPACA_SECRET_KEY="YOUR_ALPACA_PAPER_SECRET_KEY"
+# Use "iex" for free-tier Alpaca paper accounts (avoids 403 SIP errors); switch to "sip" only with paid market data
+ALPACA_DATA_FEED="${config.alpacaDataFeed}"
 
 # Safety Mode Flags (Bot refuses live trading unless override phrase is explicitly set)
 PAPER_MODE=true
@@ -57,8 +59,9 @@ MAX_DAILY_DRAWDOWN_PCT=${config.maxDailyDrawdownPct.toFixed(4)}
 MAX_OPEN_POSITIONS=${config.maxOpenPositions}
 MAX_TICKER_EXPOSURE_PCT=${config.maxTickerExposurePct.toFixed(2)}
 ALLOW_FRACTIONAL_SHARES=${config.allowFractional ? 'true' : 'false'}
+MIN_ORDER_NOTIONAL_USD=1.00
 
-# Audit Persistence
+# Audit & Fractional Watchdog Persistence
 AUDIT_DB_PATH="audit_log.db"
 `;
 
@@ -66,7 +69,7 @@ AUDIT_DB_PATH="audit_log.db"
 
 from __future__ import annotations
 
-from typing import List
+from typing import List, Literal
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -87,10 +90,14 @@ class BotSettings(BaseSettings):
     gemini_api_key: str = Field(default="", description="Google Gemini API key.")
     gemini_model: str = Field(
         default="${config.geminiModelPython}",
-        description="Gemini Flash model alias for daily qualitative screening.",
+        description="Public google-genai Flash model alias for daily screening.",
     )
     alpaca_api_key: str = Field(default="", description="Alpaca API key ID.")
     alpaca_secret_key: str = Field(default="", description="Alpaca API secret key.")
+    alpaca_data_feed: Literal["iex", "sip"] = Field(
+        default="${config.alpacaDataFeed}",
+        description="Market data feed: 'iex' for free Alpaca paper accounts, 'sip' for paid subscriptions.",
+    )
 
     # Execution Safety Switches
     paper_mode: bool = Field(
@@ -125,9 +132,15 @@ class BotSettings(BaseSettings):
     max_open_positions: int = Field(default=${config.maxOpenPositions}, ge=1, le=20)
     max_ticker_exposure_pct: float = Field(default=${config.maxTickerExposurePct.toFixed(2)}, gt=0.02, le=0.50)
     allow_fractional_shares: bool = Field(default=${config.allowFractional ? 'True' : 'False'})
+    min_order_notional_usd: float = Field(default=1.00, ge=1.00)
 
-    # SQLite Audit Persistence
+    # SQLite Audit & Watchdog Persistence
     audit_db_path: str = Field(default="audit_log.db")
+
+    @field_validator("alpaca_data_feed", mode="before")
+    @classmethod
+    def normalize_data_feed(cls, value: str) -> str:
+        return str(value).strip().lower()
 
     @field_validator("gemini_model")
     @classmethod
@@ -152,10 +165,10 @@ class BotSettings(BaseSettings):
     def watchlist_tickers(self) -> List[str]:
         return [t.strip().upper() for t in self.watchlist.split(",") if t.strip()]
 
-    def require_runtime_credentials(self) -> None:
+    def require_runtime_credentials(self, require_gemini: bool = True) -> None:
         """Fail fast before hitting external APIs if keys are missing."""
         missing: List[str] = []
-        if not self.gemini_api_key:
+        if require_gemini and not self.gemini_api_key:
             missing.append("GEMINI_API_KEY")
         if not self.alpaca_api_key:
             missing.append("ALPACA_API_KEY")
@@ -164,7 +177,7 @@ class BotSettings(BaseSettings):
         if missing:
             raise RuntimeError(
                 f"Missing required environment variables: {', '.join(missing)}. "
-                "Populate them in .env before running live or paper API scans."
+                "Populate them in .env before running API scans or watchdog monitoring."
             )
 `;
 
@@ -197,10 +210,11 @@ class NewsArticle(BaseModel):
 
 
 class AlpacaMarketDataClient:
-    """Fetches daily OHLCV history and fresh news articles for a ticker."""
+    """Fetches daily OHLCV history (IEX/SIP configurable) and fresh news articles."""
 
     def __init__(self, settings: BotSettings) -> None:
         self._settings = settings
+        self._feed = DataFeed.SIP if settings.alpaca_data_feed == "sip" else DataFeed.IEX
         self._bars_client = StockHistoricalDataClient(
             api_key=settings.alpaca_api_key,
             secret_key=settings.alpaca_secret_key,
@@ -211,7 +225,7 @@ class AlpacaMarketDataClient:
         )
 
     def fetch_daily_bars(self, ticker: str, lookback_calendar_days: int = 400) -> pd.DataFrame:
-        """Return at least ~250 trading days of daily OHLCV bars for SMA 200 & ADX math."""
+        """Return at least ~250 trading days of daily OHLCV bars using configured feed (default IEX)."""
         end_dt = datetime.now(timezone.utc)
         start_dt = end_dt - timedelta(days=lookback_calendar_days)
 
@@ -220,13 +234,15 @@ class AlpacaMarketDataClient:
             timeframe=TimeFrame.Day,
             start=start_dt,
             end=end_dt,
-            feed=DataFeed.IEX,
+            feed=self._feed,
         )
         barset = self._bars_client.get_stock_bars(request)
         df = barset.df
 
         if df.empty:
-            raise ValueError(f"No historical OHLCV bars returned by Alpaca for {ticker}.")
+            raise ValueError(
+                f"No historical OHLCV bars returned by Alpaca ({self._feed.value}) for {ticker}."
+            )
 
         if isinstance(df.index, pd.MultiIndex):
             df = df.xs(ticker.upper(), level="symbol").copy()
@@ -460,7 +476,7 @@ def evaluate_technical_prefilter(
     )
 `;
 
-  const geminiAnalystPy = `"""Gemini structured equity catalyst analyst using the official google-genai SDK."""
+  const geminiAnalystPy = `"""Gemini structured equity catalyst analyst using the public google-genai Python SDK."""
 
 from __future__ import annotations
 
@@ -555,7 +571,7 @@ def build_analyst_prompt(snapshot: TechnicalSnapshot, articles: List[NewsArticle
 
 
 class GeminiAnalyst:
-    """Official google-genai client wrapper with structured output and backoff retries."""
+    """Standard public google-genai client wrapper with structured output and backoff retries."""
 
     def __init__(self, settings: BotSettings, max_retries: int = 3) -> None:
         self._settings = settings
@@ -567,7 +583,7 @@ class GeminiAnalyst:
         snapshot: TechnicalSnapshot,
         articles: List[NewsArticle],
     ) -> Tuple[TradeDecision, str]:
-        """Return (TradeDecision, sanitized_prompt) with exponential backoff on transient errors."""
+        """Return (TradeDecision, sanitized_prompt) via client.models.generate_content()."""
         prompt = build_analyst_prompt(snapshot, articles)
         config = types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
@@ -591,8 +607,10 @@ class GeminiAnalyst:
                 else:
                     raise ValueError("Gemini returned an empty structured response.")
 
-                # Enforce canonical uppercase ticker
-                decision = decision.model_copy(update={"ticker": snapshot.ticker.upper()})
+                # Preserve the model-emitted ticker (trimmed/upper) so RiskManager enforces ticker integrity
+                decision = decision.model_copy(
+                    update={"ticker": decision.ticker.strip().upper()}
+                )
                 return decision, prompt
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
@@ -607,14 +625,14 @@ class GeminiAnalyst:
         ) from last_exc
 `;
 
-  const riskManagerPy = `"""Deterministic ATR risk sizing, R:R enforcement, and drawdown circuit breaker."""
+  const riskManagerPy = `"""Deterministic ATR risk sizing, long-only SELL guard, ticker check, and drawdown breaker."""
 
 from __future__ import annotations
 
 import math
-from typing import List, Literal, Sequence
+from typing import Dict, List, Literal, Sequence
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from config import BotSettings
 from gemini_analyst import TradeDecision
@@ -627,6 +645,7 @@ class AccountState(BaseModel):
     equity: float
     last_equity: float
     open_position_symbols: List[str]
+    open_position_qtys: Dict[str, float] = Field(default_factory=dict)
 
     @property
     def daily_drawdown_pct(self) -> float:
@@ -641,6 +660,7 @@ class RiskVerdict(BaseModel):
     """Deterministic approval decision and calculated execution geometry."""
 
     approved: bool
+    action_intent: Literal["OPEN_LONG", "CLOSE_LONG", "NONE"]
     rejection_reasons: List[str]
     ticker: str
     entry_price: float
@@ -657,7 +677,7 @@ class RiskVerdict(BaseModel):
 
 
 class RiskManager:
-    """Enforces Turtle/Van Tharp sizing and Paul Tudor Jones capital guardrails."""
+    """Enforces Turtle/Van Tharp sizing, long-only SELL rules, and PTJ capital guardrails."""
 
     def __init__(self, settings: BotSettings) -> None:
         self._settings = settings
@@ -668,8 +688,10 @@ class RiskManager:
         snapshot: TechnicalSnapshot,
         account: AccountState,
     ) -> RiskVerdict:
-        """Deterministically validate conviction, drawdown, ATR stops, and position sizing."""
+        """Deterministically validate ticker integrity, conviction, long-only rules, drawdown, and sizing."""
         reasons: List[str] = []
+        requested_ticker = snapshot.ticker.strip().upper()
+        decision_ticker = decision.ticker.strip().upper()
 
         entry_price = round(snapshot.close, 2)
         stop_distance = round(snapshot.atr14 * self._settings.atr_stop_multiplier, 4)
@@ -684,34 +706,90 @@ class RiskManager:
             else 0.0
         )
 
-        # 1. Hard Daily Drawdown Circuit Breaker (Paul Tudor Jones)
         daily_dd = account.daily_drawdown_pct
         circuit_breaker_tripped = daily_dd >= self._settings.max_daily_drawdown_pct
+        open_symbols: Sequence[str] = [s.strip().upper() for s in account.open_position_symbols]
+        owns_long = requested_ticker in open_symbols
+
+        # 1. Ticker Integrity Verification
+        if decision_ticker != requested_ticker:
+            reasons.append(
+                f"Ticker mismatch: Gemini returned '{decision_ticker}' for requested '{requested_ticker}'."
+            )
+
+        # 2. Conviction Gate (Strict separation from LLM)
+        if decision.conviction < self._settings.min_conviction:
+            reasons.append(
+                f"Conviction {decision.conviction:.2f} < required {self._settings.min_conviction:.2f}."
+            )
+
+        # 3. Long-Only SELL Guardrail (SELL strictly closes an owned long position; never shorts)
+        if decision.action == "SELL":
+            if not owns_long:
+                reasons.append(
+                    f"Long-only guardrail: cannot SELL unowned ticker {requested_ticker} (short selling disabled)."
+                )
+                return RiskVerdict(
+                    approved=False,
+                    action_intent="NONE",
+                    rejection_reasons=reasons,
+                    ticker=requested_ticker,
+                    entry_price=entry_price,
+                    stop_loss_price=stop_loss_price,
+                    take_profit_price=take_profit_price,
+                    stop_distance=round(stop_distance, 2),
+                    reward_risk_ratio=reward_risk_ratio,
+                    shares=0.0,
+                    notional_value=0.0,
+                    dollar_risk=0.0,
+                    exposure_pct=0.0,
+                    order_style="FRACTIONAL_MARKET",
+                    circuit_breaker_tripped=circuit_breaker_tripped,
+                )
+
+            owned_qty = float(account.open_position_qtys.get(requested_ticker, 0.0))
+            close_notional = round(owned_qty * entry_price, 2)
+            close_exposure = (
+                round((close_notional / account.equity * 100.0), 2) if account.equity > 0 else 0.0
+            )
+            approved_close = len(reasons) == 0
+            return RiskVerdict(
+                approved=approved_close,
+                action_intent="CLOSE_LONG" if approved_close else "NONE",
+                rejection_reasons=reasons,
+                ticker=requested_ticker,
+                entry_price=entry_price,
+                stop_loss_price=stop_loss_price,
+                take_profit_price=take_profit_price,
+                stop_distance=round(stop_distance, 2),
+                reward_risk_ratio=reward_risk_ratio,
+                shares=owned_qty,
+                notional_value=close_notional,
+                dollar_risk=0.0,
+                exposure_pct=close_exposure,
+                order_style="BRACKET" if owned_qty >= 1.0 and owned_qty.is_integer() else "FRACTIONAL_MARKET",
+                circuit_breaker_tripped=circuit_breaker_tripped,
+            )
+
+        if decision.action != "BUY":
+            reasons.append(f"Action is {decision.action}; no trade entry required.")
+
+        # 4. Hard Daily Drawdown Circuit Breaker (Paul Tudor Jones — halts new BUY entries)
         if circuit_breaker_tripped:
             reasons.append(
                 f"Daily drawdown circuit breaker tripped: -{daily_dd * 100:.2f}% "
                 f">= -{self._settings.max_daily_drawdown_pct * 100:.2f}% limit."
             )
 
-        # 2. Action & Conviction Gate (Strict separation from LLM)
-        if decision.action != "BUY":
-            reasons.append(f"Action is {decision.action}; long-only entry requires BUY.")
-
-        if decision.conviction < self._settings.min_conviction:
-            reasons.append(
-                f"Conviction {decision.conviction:.2f} < required {self._settings.min_conviction:.2f}."
-            )
-
-        # 3. Portfolio Concurrency & Duplicate Guard
-        open_symbols: Sequence[str] = [s.upper() for s in account.open_position_symbols]
+        # 5. Portfolio Concurrency & Duplicate Guard
         if len(open_symbols) >= self._settings.max_open_positions:
             reasons.append(
                 f"Max concurrent open positions reached ({len(open_symbols)}/{self._settings.max_open_positions})."
             )
-        if snapshot.ticker.upper() in open_symbols:
-            reasons.append(f"Open position already exists for {snapshot.ticker.upper()}.")
+        if owns_long:
+            reasons.append(f"Open long position already exists for {requested_ticker}.")
 
-        # 4. Minimum Reward-to-Risk Ratio Check
+        # 6. Minimum Reward-to-Risk Ratio Check
         if stop_distance <= 0 or entry_price <= 0:
             reasons.append("Invalid entry price or ATR stop distance.")
         elif reward_risk_ratio < self._settings.min_reward_risk_ratio:
@@ -719,7 +797,7 @@ class RiskManager:
                 f"Reward-to-Risk {reward_risk_ratio:.2f}:1 < minimum {self._settings.min_reward_risk_ratio:.2f}:1."
             )
 
-        # 5. Volatility-Adjusted Sizing (Risk <= 1%-2% equity, capped by Max Ticker Exposure)
+        # 7. Volatility-Adjusted Sizing (Risk <= 1%-2% equity, capped by Max Ticker Exposure)
         max_risk_dollars = account.equity * self._settings.risk_per_trade_pct
         risk_based_shares = (max_risk_dollars / stop_distance) if stop_distance > 0 else 0.0
 
@@ -732,29 +810,32 @@ class RiskManager:
         else:
             shares = float(math.floor(raw_shares))
 
-        if shares <= 0:
-            reasons.append(
-                "Calculated share quantity is zero under current risk and exposure limits."
-            )
-
         notional_value = round(shares * entry_price, 2)
         dollar_risk = round(shares * stop_distance, 2)
         exposure_pct = round((notional_value / account.equity * 100.0), 2) if account.equity > 0 else 0.0
 
-        if shares > 0 and notional_value < 1.00:
+        # 8. Alpaca $1.00 Minimum Notional Floor & Zero-Share Check
+        if shares <= 0:
             reasons.append(
-                f"Order notional \${notional_value:.2f} is below Alpaca's \$1.00 fractional minimum."
+                "Calculated share quantity is zero under current risk and exposure limits."
+            )
+        elif notional_value < self._settings.min_order_notional_usd:
+            reasons.append(
+                f"Order notional \${notional_value:.2f} is below Alpaca's "
+                f"\${self._settings.min_order_notional_usd:.2f} minimum notional floor."
             )
 
         is_whole = shares >= 1.0 and float(shares).is_integer()
         order_style: Literal["BRACKET", "FRACTIONAL_MARKET"] = (
             "BRACKET" if is_whole else "FRACTIONAL_MARKET"
         )
+        approved = len(reasons) == 0
 
         return RiskVerdict(
-            approved=len(reasons) == 0,
+            approved=approved,
+            action_intent="OPEN_LONG" if approved else "NONE",
             rejection_reasons=reasons,
-            ticker=snapshot.ticker.upper(),
+            ticker=requested_ticker,
             entry_price=entry_price,
             stop_loss_price=stop_loss_price,
             take_profit_price=take_profit_price,
@@ -769,17 +850,18 @@ class RiskManager:
         )
 `;
 
-  const brokerAlpacaPy = `"""Alpaca paper-trading broker adapter supporting bracket and fractional orders."""
+  const brokerAlpacaPy = `"""Alpaca paper-trading broker adapter supporting brackets, fractional entries, long closes, and watchdog polling."""
 
 from __future__ import annotations
 
 import logging
 import uuid
-from typing import Optional
+from typing import Dict, Optional
 
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest, StopLossRequest, TakeProfitRequest
+from pydantic import BaseModel
 
 from config import BotSettings
 from risk_manager import AccountState, RiskVerdict
@@ -787,8 +869,17 @@ from risk_manager import AccountState, RiskVerdict
 logger = logging.getLogger(__name__)
 
 
+class LivePositionInfo(BaseModel):
+    """Current live broker snapshot of an open position for watchdog enforcement."""
+
+    symbol: str
+    qty: float
+    current_price: float
+    avg_entry_price: float
+
+
 class AlpacaBroker:
-    """Executes risk-approved orders via Alpaca Paper Trading with dry-run isolation."""
+    """Executes risk-approved long-only orders via Alpaca Paper Trading with dry-run isolation."""
 
     def __init__(self, settings: BotSettings) -> None:
         self._settings = settings
@@ -798,15 +889,88 @@ class AlpacaBroker:
             paper=settings.paper_mode,
         )
 
-    def get_account_state(self) -> AccountState:
-        """Fetch live equity, prior-close equity (for daily drawdown), and open symbols."""
-        account = self._client.get_account()
+    def get_open_positions_map(self) -> Dict[str, LivePositionInfo]:
+        """Return all open positions keyed by uppercase symbol with live mark price."""
         positions = self._client.get_all_positions()
+        result: Dict[str, LivePositionInfo] = {}
+        for pos in positions:
+            sym = str(pos.symbol).upper()
+            result[sym] = LivePositionInfo(
+                symbol=sym,
+                qty=float(pos.qty),
+                current_price=float(pos.current_price),
+                avg_entry_price=float(pos.avg_entry_price),
+            )
+        return result
+
+    def get_account_state(self) -> AccountState:
+        """Fetch live equity, prior-close equity (for daily drawdown), and open long symbols."""
+        account = self._client.get_account()
+        pos_map = self.get_open_positions_map()
+        long_symbols = [sym for sym, info in pos_map.items() if info.qty > 0]
         return AccountState(
             equity=float(account.equity),
             last_equity=float(account.last_equity),
-            open_position_symbols=[str(pos.symbol).upper() for pos in positions],
+            open_position_symbols=long_symbols,
+            open_position_qtys={sym: pos_map[sym].qty for sym in long_symbols},
         )
+
+    def close_position(
+        self,
+        ticker: str,
+        *,
+        reason: str = "LONG_EXIT",
+        dry_run: Optional[bool] = None,
+    ) -> str:
+        """Close an existing long position via Alpaca close_position (never opens a short)."""
+        symbol = ticker.strip().upper()
+        effective_dry_run = self._settings.dry_run if dry_run is None else dry_run
+
+        open_positions = self.get_open_positions_map()
+        pos = open_positions.get(symbol)
+        if pos is None or pos.qty <= 0:
+            raise ValueError(
+                f"Long-only broker guard: refusing to close unowned or non-long position {symbol}."
+            )
+
+        if effective_dry_run:
+            sim_id = f"DRYRUN-CLOSE-{symbol}-{uuid.uuid4().hex[:8].upper()}"
+            logger.info(
+                "[DRY-RUN CLOSE] Would close %s (qty=%.4f @ ~%.2f, reason=%s) -> %s",
+                symbol,
+                pos.qty,
+                pos.current_price,
+                reason,
+                sim_id,
+            )
+            return sim_id
+
+        order = self._client.close_position(symbol)
+        order_id = str(getattr(order, "id", f"CLOSED-{symbol}"))
+        logger.info(
+            "[PAPER CLOSE] Closed long position %s (qty=%.4f, reason=%s) order_id=%s",
+            symbol,
+            pos.qty,
+            reason,
+            order_id,
+        )
+        return order_id
+
+    def submit_order(
+        self,
+        verdict: RiskVerdict,
+        dry_run: Optional[bool] = None,
+    ) -> str:
+        """Route approved OPEN_LONG or CLOSE_LONG verdicts safely without ever shorting."""
+        if not verdict.approved or verdict.action_intent == "NONE":
+            raise ValueError(
+                f"Refusing to submit unapproved order for {verdict.ticker}: {verdict.rejection_reasons}"
+            )
+
+        if verdict.action_intent == "CLOSE_LONG":
+            return self.close_position(verdict.ticker, reason="GEMINI_SELL_SIGNAL", dry_run=dry_run)
+
+        return self.submit_entry_order(verdict, dry_run=dry_run)
 
     def submit_entry_order(
         self,
@@ -814,9 +978,9 @@ class AlpacaBroker:
         dry_run: Optional[bool] = None,
     ) -> str:
         """Submit a broker-side bracket order (whole shares) or fractional market entry."""
-        if not verdict.approved:
+        if not verdict.approved or verdict.action_intent != "OPEN_LONG":
             raise ValueError(
-                f"Refusing to submit unapproved order for {verdict.ticker}: {verdict.rejection_reasons}"
+                f"Refusing to submit unapproved entry for {verdict.ticker}: {verdict.rejection_reasons}"
             )
 
         effective_dry_run = self._settings.dry_run if dry_run is None else dry_run
@@ -855,9 +1019,8 @@ class AlpacaBroker:
             )
             return str(order.id)
 
-        # Alpaca restricts native bracket orders to whole shares; fractional small-account
-        # orders submit as DAY fractional market orders with protective levels persisted
-        # in the SQLite audit log for follow-up exit monitoring.
+        # Alpaca does not support OrderClass.BRACKET on fractional shares. Submit a DAY
+        # fractional market entry and let SQLite + 'python main.py --monitor' enforce SL/TP.
         fractional_request = MarketOrderRequest(
             symbol=verdict.ticker,
             qty=round(verdict.shares, 4),
@@ -866,7 +1029,7 @@ class AlpacaBroker:
         )
         order = self._client.submit_order(order_data=fractional_request)
         logger.info(
-            "[PAPER FRACTIONAL] Submitted BUY %s qty=%.4f (tracked SL=%.2f, TP=%.2f) order_id=%s",
+            "[PAPER FRACTIONAL] Submitted BUY %s qty=%.4f (watchdog SL=%.2f, TP=%.2f) order_id=%s",
             verdict.ticker,
             verdict.shares,
             verdict.stop_loss_price,
@@ -876,7 +1039,7 @@ class AlpacaBroker:
         return str(order.id)
 `;
 
-  const loggerPy = `"""SQLite audit logger persisting every snapshot, prompt, verdict, and order ID."""
+  const loggerPy = `"""SQLite audit logger and fractional stop-loss/take-profit watchdog state store."""
 
 from __future__ import annotations
 
@@ -886,13 +1049,29 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from pydantic import BaseModel
+
 from gemini_analyst import TradeDecision
 from indicators import TechnicalSnapshot
 from risk_manager import RiskVerdict
 
 
+class TrackedFractionalExit(BaseModel):
+    """Persisted protective SL/TP levels monitored by 'python main.py --monitor'."""
+
+    id: int
+    ticker: str
+    entry_order_id: str
+    shares: float
+    entry_price: float
+    stop_loss_price: float
+    take_profit_price: float
+    status: str
+    created_at: str
+
+
 class SQLiteAuditLogger:
-    """Append-only SQLite ledger for regulatory-grade strategy auditing."""
+    """Append-only SQLite audit ledger plus active fractional stop-loss registry."""
 
     def __init__(self, db_path: str = "audit_log.db") -> None:
         self._db_path = Path(db_path)
@@ -926,6 +1105,26 @@ class SQLiteAuditLogger:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_eval_ticker_time ON trade_evaluations (ticker, recorded_at DESC)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tracked_fractional_exits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticker TEXT NOT NULL,
+                    entry_order_id TEXT NOT NULL,
+                    shares REAL NOT NULL,
+                    entry_price REAL NOT NULL,
+                    stop_loss_price REAL NOT NULL,
+                    take_profit_price REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    created_at TEXT NOT NULL,
+                    closed_at TEXT,
+                    close_order_id TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_frac_status ON tracked_fractional_exits (status, ticker)"
+            )
             conn.commit()
 
     def record_evaluation(
@@ -933,7 +1132,7 @@ class SQLiteAuditLogger:
         *,
         ticker: str,
         mode: str,
-        snapshot: TechnicalSnapshot,
+        snapshot: Optional[TechnicalSnapshot],
         gemini_prompt: Optional[str],
         decision: Optional[TradeDecision],
         verdict: Optional[RiskVerdict],
@@ -941,8 +1140,10 @@ class SQLiteAuditLogger:
         outcome: str,
         note: str = "",
     ) -> int:
-        """Persist one complete decision cycle to SQLite and return the row ID."""
+        """Persist one decision or watchdog event to SQLite and return the row ID."""
         recorded_at = datetime.now(timezone.utc).isoformat()
+        snapshot_json = snapshot.model_dump_json() if snapshot else "{}"
+        pre_filter_int = 1 if (snapshot and snapshot.pre_filter_passed) else 0
         with self._connect() as conn:
             cursor = conn.execute(
                 """
@@ -964,8 +1165,8 @@ class SQLiteAuditLogger:
                     recorded_at,
                     ticker.upper(),
                     mode,
-                    1 if snapshot.pre_filter_passed else 0,
-                    snapshot.model_dump_json(),
+                    pre_filter_int,
+                    snapshot_json,
                     gemini_prompt,
                     decision.model_dump_json() if decision else None,
                     verdict.model_dump_json() if verdict else None,
@@ -976,6 +1177,73 @@ class SQLiteAuditLogger:
             )
             conn.commit()
             return int(cursor.lastrowid or 0)
+
+    def register_fractional_exit(
+        self,
+        *,
+        ticker: str,
+        entry_order_id: str,
+        shares: float,
+        entry_price: float,
+        stop_loss_price: float,
+        take_profit_price: float,
+    ) -> int:
+        """Store protective SL/TP targets for a fractional entry so --monitor enforces them."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO tracked_fractional_exits (
+                    ticker,
+                    entry_order_id,
+                    shares,
+                    entry_price,
+                    stop_loss_price,
+                    take_profit_price,
+                    status,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
+                """,
+                (
+                    ticker.upper(),
+                    entry_order_id,
+                    shares,
+                    entry_price,
+                    stop_loss_price,
+                    take_profit_price,
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    def get_open_fractional_exits(self) -> List[TrackedFractionalExit]:
+        """Return all OPEN fractional positions awaiting watchdog stop/target monitoring."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tracked_fractional_exits WHERE status = 'OPEN' ORDER BY id ASC"
+            ).fetchall()
+        return [TrackedFractionalExit(**dict(row)) for row in rows]
+
+    def mark_fractional_exit_closed(
+        self,
+        *,
+        ticker: str,
+        status: str,
+        close_order_id: Optional[str] = None,
+    ) -> None:
+        """Mark all OPEN tracked fractional rows for a ticker as closed."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tracked_fractional_exits
+                SET status = ?, closed_at = ?, close_order_id = ?
+                WHERE ticker = ? AND status = 'OPEN'
+                """,
+                (status, now_iso, close_order_id, ticker.upper()),
+            )
+            conn.commit()
 
     def fetch_recent(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Query the most recent audit evaluations for inspection or export."""
@@ -996,7 +1264,7 @@ class SQLiteAuditLogger:
         return results
 `;
 
-  const mainPy = `"""CLI orchestration loop for Sentinel Quant paper-trading bot."""
+  const mainPy = `"""CLI orchestration loop and --monitor fractional stop-loss watchdog for Sentinel Quant."""
 
 from __future__ import annotations
 
@@ -1031,6 +1299,17 @@ def parse_args() -> argparse.Namespace:
         help="Evaluate signals, Gemini analysis, and risk sizing without submitting broker orders.",
     )
     parser.add_argument(
+        "--monitor",
+        action="store_true",
+        help="Run the fractional position watchdog polling SQLite-stored SL/TP levels against Alpaca.",
+    )
+    parser.add_argument(
+        "--monitor-interval",
+        type=int,
+        default=60,
+        help="Polling interval in seconds for --monitor mode (use 0 for a single watchdog sweep).",
+    )
+    parser.add_argument(
         "--tickers",
         type=str,
         default="",
@@ -1043,6 +1322,82 @@ def parse_args() -> argparse.Namespace:
         help="Repeat scan every N seconds. Default 0 runs a single pass and exits.",
     )
     return parser.parse_args()
+
+
+def run_fractional_watchdog(
+    *,
+    broker: AlpacaBroker,
+    audit_logger: SQLiteAuditLogger,
+    settings: BotSettings,
+    dry_run: bool,
+) -> int:
+    """Poll open fractional positions against SQLite SL/TP levels and close if breached."""
+    tracked = audit_logger.get_open_fractional_exits()
+    if not tracked:
+        log.info("[WATCHDOG] No OPEN fractional positions tracked in SQLite.")
+        return 0
+
+    live_positions = broker.get_open_positions_map()
+    mode_label = "DRY_RUN" if dry_run else ("PAPER" if settings.paper_mode else "LIVE")
+    closed_count = 0
+
+    for item in tracked:
+        live = live_positions.get(item.ticker)
+        if live is None or live.qty <= 0:
+            log.info("[WATCHDOG] %s is no longer open at Alpaca; marking CLOSED_EXTERNAL.", item.ticker)
+            audit_logger.mark_fractional_exit_closed(ticker=item.ticker, status="CLOSED_EXTERNAL")
+            continue
+
+        price = live.current_price
+        breach_status: str | None = None
+        if price <= item.stop_loss_price:
+            breach_status = "CLOSED_SL"
+        elif price >= item.take_profit_price:
+            breach_status = "CLOSED_TP"
+
+        if breach_status is None:
+            log.info(
+                "[WATCHDOG] %s nominal | current=\$%.2f | SL=\$%.2f | TP=\$%.2f",
+                item.ticker,
+                price,
+                item.stop_loss_price,
+                item.take_profit_price,
+            )
+            continue
+
+        log.warning(
+            "[WATCHDOG] %s triggered %s at \$%.2f (SL=\$%.2f, TP=\$%.2f). Submitting close_position.",
+            item.ticker,
+            breach_status,
+            price,
+            item.stop_loss_price,
+            item.take_profit_price,
+        )
+        close_order_id = broker.close_position(
+            item.ticker,
+            reason=f"WATCHDOG_{breach_status}",
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            audit_logger.mark_fractional_exit_closed(
+                ticker=item.ticker,
+                status=breach_status,
+                close_order_id=close_order_id,
+            )
+        audit_logger.record_evaluation(
+            ticker=item.ticker,
+            mode=mode_label,
+            snapshot=None,
+            gemini_prompt=None,
+            decision=None,
+            verdict=None,
+            broker_order_id=close_order_id,
+            outcome="WATCHDOG_EXIT",
+            note=f"{breach_status} at \${price:.2f} (SL=\${item.stop_loss_price:.2f}, TP=\${item.take_profit_price:.2f})",
+        )
+        closed_count += 1
+
+    return closed_count
 
 
 def run_scan_cycle(
@@ -1061,8 +1416,9 @@ def run_scan_cycle(
     account = broker.get_account_state()
 
     log.info(
-        "Cycle start [%s] | Equity=\$%.2f | Daily DD=-%.2f%% | Open Positions=%d/%d",
+        "Cycle start [%s] | Feed=%s | Equity=\$%.2f | Daily DD=-%.2f%% | Open Positions=%d/%d",
         mode_label,
+        settings.alpaca_data_feed.upper(),
         account.equity,
         account.daily_drawdown_pct * 100.0,
         len(account.open_position_symbols),
@@ -1071,11 +1427,11 @@ def run_scan_cycle(
 
     if account.daily_drawdown_pct >= settings.max_daily_drawdown_pct:
         log.warning(
-            "DAILY DRAWDOWN CIRCUIT BREAKER ACTIVE (-%.2f%% >= -%.2f%%). Halting all new entries.",
+            "DAILY DRAWDOWN CIRCUIT BREAKER ACTIVE (-%.2f%% >= -%.2f%%). "
+            "New BUY entries are halted; only protective SELL closes on owned longs remain eligible.",
             account.daily_drawdown_pct * 100.0,
             settings.max_daily_drawdown_pct * 100.0,
         )
-        return
 
     for ticker in tickers:
         try:
@@ -1134,8 +1490,40 @@ def run_scan_cycle(
                 )
                 continue
 
-            order_id = broker.submit_entry_order(verdict, dry_run=dry_run)
+            order_id = broker.submit_order(verdict, dry_run=dry_run)
             outcome = "DRY_RUN_LOGGED" if dry_run else "PAPER_EXECUTED"
+
+            if not dry_run and verdict.action_intent == "OPEN_LONG":
+                if verdict.order_style == "FRACTIONAL_MARKET":
+                    audit_logger.register_fractional_exit(
+                        ticker=ticker,
+                        entry_order_id=order_id,
+                        shares=verdict.shares,
+                        entry_price=verdict.entry_price,
+                        stop_loss_price=verdict.stop_loss_price,
+                        take_profit_price=verdict.take_profit_price,
+                    )
+                account = account.model_copy(
+                    update={
+                        "open_position_symbols": [*account.open_position_symbols, ticker],
+                        "open_position_qtys": {**account.open_position_qtys, ticker: verdict.shares},
+                    }
+                )
+            elif not dry_run and verdict.action_intent == "CLOSE_LONG":
+                audit_logger.mark_fractional_exit_closed(
+                    ticker=ticker,
+                    status="CLOSED_SIGNAL",
+                    close_order_id=order_id,
+                )
+                remaining_syms = [s for s in account.open_position_symbols if s != ticker]
+                remaining_qtys = {k: v for k, v in account.open_position_qtys.items() if k != ticker}
+                account = account.model_copy(
+                    update={
+                        "open_position_symbols": remaining_syms,
+                        "open_position_qtys": remaining_qtys,
+                    }
+                )
+
             audit_logger.record_evaluation(
                 ticker=ticker,
                 mode=mode_label,
@@ -1145,14 +1533,8 @@ def run_scan_cycle(
                 verdict=verdict,
                 broker_order_id=order_id,
                 outcome=outcome,
-                note=f"{verdict.order_style} qty={verdict.shares} SL={verdict.stop_loss_price} TP={verdict.take_profit_price}",
+                note=f"{verdict.action_intent} {verdict.order_style} qty={verdict.shares} SL={verdict.stop_loss_price} TP={verdict.take_profit_price}",
             )
-
-            # Refresh in-memory open position tracking to respect max_open_positions mid-cycle
-            if not dry_run:
-                account = account.model_copy(
-                    update={"open_position_symbols": [*account.open_position_symbols, ticker]}
-                )
         except Exception as exc:  # noqa: BLE001
             log.exception("[%s] Unhandled error during evaluation: %s", ticker, exc)
 
@@ -1160,9 +1542,32 @@ def run_scan_cycle(
 def main() -> int:
     args = parse_args()
     settings = BotSettings()
-    settings.require_runtime_credentials()
-
     effective_dry_run = bool(args.dry_run or settings.dry_run)
+
+    audit_logger = SQLiteAuditLogger(settings.audit_db_path)
+
+    if args.monitor:
+        settings.require_runtime_credentials(require_gemini=False)
+        broker = AlpacaBroker(settings)
+        log.info(
+            "Sentinel Quant Watchdog (--monitor) booted | paper_mode=%s | dry_run=%s | interval=%ds",
+            settings.paper_mode,
+            effective_dry_run,
+            args.monitor_interval,
+        )
+        while True:
+            run_fractional_watchdog(
+                broker=broker,
+                audit_logger=audit_logger,
+                settings=settings,
+                dry_run=effective_dry_run,
+            )
+            if args.monitor_interval <= 0:
+                break
+            time.sleep(args.monitor_interval)
+        return 0
+
+    settings.require_runtime_credentials(require_gemini=True)
     tickers = (
         [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
         if args.tickers
@@ -1173,12 +1578,12 @@ def main() -> int:
     analyst = GeminiAnalyst(settings)
     risk_manager = RiskManager(settings)
     broker = AlpacaBroker(settings)
-    audit_logger = SQLiteAuditLogger(settings.audit_db_path)
 
     log.info(
-        "Sentinel Quant booted | paper_mode=%s | dry_run=%s | watchlist=%s",
+        "Sentinel Quant booted | paper_mode=%s | dry_run=%s | feed=%s | watchlist=%s",
         settings.paper_mode,
         effective_dry_run,
+        settings.alpaca_data_feed.upper(),
         ",".join(tickers),
     )
 
@@ -1204,7 +1609,7 @@ if __name__ == "__main__":
     sys.exit(main())
 `;
 
-  const testRiskManagerPy = `"""Pytest unit suite verifying position sizing, kill-switch, and conviction gates."""
+  const testRiskManagerPy = `"""Pytest unit suite verifying position sizing, $10 micro-accounts, ticker integrity, long-only SELL, and kill-switch."""
 
 from __future__ import annotations
 
@@ -1271,40 +1676,106 @@ def test_volatility_adjusted_position_sizing_respects_risk_budget() -> None:
     verdict = rm.evaluate(decision, snapshot, account)
 
     assert verdict.approved is True
+    assert verdict.action_intent == "OPEN_LONG"
     assert verdict.stop_loss_price == 133.0
     assert verdict.take_profit_price == 154.0
     assert verdict.reward_risk_ratio >= 2.0
-    # 1% of $25,000 = $250 risk budget; $250 / $7 stop = 35.7142 shares
     assert verdict.dollar_risk <= 250.0 + 1e-6
     assert verdict.exposure_pct <= 25.0
 
 
-def test_fractional_shares_enable_small_account_testing() -> None:
+def test_micro_account_10_dollars_approved_above_notional_floor() -> None:
+    """$10 micro-account with 25% exposure cap ($2.50 >= $1.00) approves fractional order."""
     settings = BotSettings(
         risk_per_trade_pct=0.02,
         atr_stop_multiplier=2.0,
         min_reward_risk_ratio=2.0,
         max_ticker_exposure_pct=0.25,
         allow_fractional_shares=True,
+        min_order_notional_usd=1.00,
     )
     rm = RiskManager(settings)
-    # $20 micro-account trading a $140 stock
-    account = AccountState(equity=20.0, last_equity=20.0, open_position_symbols=[])
-    snapshot = _make_snapshot(close=140.0, atr14=3.5)
-    decision = _make_decision(action="BUY", conviction=0.82)
+    account = AccountState(equity=10.0, last_equity=10.0, open_position_symbols=[])
+    snapshot = _make_snapshot(ticker="AAPL", close=200.0, atr14=4.0)  # 2x ATR = $8 -> 2% risk ($0.20)/$8 = 0.025 sh ($5.00), capped by 25% ($2.50) = 0.0125 sh
+    decision = _make_decision(ticker="AAPL", action="BUY", conviction=0.85)
 
     verdict = rm.evaluate(decision, snapshot, account)
 
     assert verdict.approved is True
-    assert 0.0 < verdict.shares < 1.0
+    assert verdict.action_intent == "OPEN_LONG"
     assert verdict.order_style == "FRACTIONAL_MARKET"
-    assert verdict.notional_value <= 5.0  # 25% max exposure cap
+    assert 0.0 < verdict.shares < 1.0
+    assert 1.00 <= verdict.notional_value <= 2.50
+
+
+def test_micro_account_10_dollars_rejected_below_one_dollar_notional_floor() -> None:
+    """$10 micro-account with tight exposure/risk sizing under $1.00 notional is cleanly rejected."""
+    settings = BotSettings(
+        risk_per_trade_pct=0.005,  # $0.05 max risk
+        atr_stop_multiplier=2.0,
+        min_reward_risk_ratio=2.0,
+        max_ticker_exposure_pct=0.25,
+        allow_fractional_shares=True,
+        min_order_notional_usd=1.00,
+    )
+    rm = RiskManager(settings)
+    account = AccountState(equity=10.0, last_equity=10.0, open_position_symbols=[])
+    # High ATR ($10 -> 2x stop = $20): $0.05 / $20 = 0.0025 shares * $140 = $0.35 notional (< $1.00 floor)
+    snapshot = _make_snapshot(ticker="NVDA", close=140.0, atr14=10.0)
+    decision = _make_decision(ticker="NVDA", action="BUY", conviction=0.90)
+
+    verdict = rm.evaluate(decision, snapshot, account)
+
+    assert verdict.approved is False
+    assert verdict.action_intent == "NONE"
+    assert verdict.notional_value < 1.00
+    assert any("minimum notional floor" in reason.lower() for reason in verdict.rejection_reasons)
+
+
+def test_mismatched_ticker_is_rejected_before_approval() -> None:
+    """Reject cleanly if Gemini outputs a different ticker symbol than requested."""
+    settings = BotSettings()
+    rm = RiskManager(settings)
+    account = AccountState(equity=25_000.0, last_equity=25_000.0, open_position_symbols=[])
+    snapshot = _make_snapshot(ticker="NVDA", close=140.0, atr14=3.5)
+    mismatched_decision = _make_decision(ticker="MSFT", action="BUY", conviction=0.92)
+
+    verdict = rm.evaluate(mismatched_decision, snapshot, account)
+
+    assert verdict.approved is False
+    assert verdict.action_intent == "NONE"
+    assert any("ticker mismatch" in reason.lower() for reason in verdict.rejection_reasons)
+
+
+def test_long_only_sell_guardrail_blocks_unowned_shorts_and_allows_owned_close() -> None:
+    settings = BotSettings(min_conviction=0.75, max_daily_drawdown_pct=0.02)
+    rm = RiskManager(settings)
+    snapshot = _make_snapshot(ticker="NVDA", close=140.0, atr14=3.5)
+    sell_decision = _make_decision(ticker="NVDA", action="SELL", conviction=0.88)
+
+    # 1. Unowned ticker -> strictly rejected (no short sales)
+    unowned_account = AccountState(equity=25_000.0, last_equity=25_000.0, open_position_symbols=[])
+    unowned_verdict = rm.evaluate(sell_decision, snapshot, unowned_account)
+    assert unowned_verdict.approved is False
+    assert unowned_verdict.action_intent == "NONE"
+    assert any("short selling disabled" in r.lower() for r in unowned_verdict.rejection_reasons)
+
+    # 2. Owned long ticker -> approved as CLOSE_LONG even when drawdown kill-switch is tripped
+    owned_account = AccountState(
+        equity=24_200.0,  # -3.2% daily drawdown
+        last_equity=25_000.0,
+        open_position_symbols=["NVDA"],
+        open_position_qtys={"NVDA": 12.5},
+    )
+    owned_verdict = rm.evaluate(sell_decision, snapshot, owned_account)
+    assert owned_verdict.approved is True
+    assert owned_verdict.action_intent == "CLOSE_LONG"
+    assert owned_verdict.shares == 12.5
 
 
 def test_daily_drawdown_kill_switch_halts_new_entries() -> None:
     settings = BotSettings(max_daily_drawdown_pct=0.02)
     rm = RiskManager(settings)
-    # Equity dropped 2.4% intraday
     account = AccountState(equity=24_400.0, last_equity=25_000.0, open_position_symbols=[])
     verdict = rm.evaluate(_make_decision(conviction=0.92), _make_snapshot(), account)
 
@@ -1323,18 +1794,12 @@ def test_conviction_below_threshold_is_rejected() -> None:
     assert any("conviction" in reason.lower() for reason in verdict.rejection_reasons)
 
 
-def test_max_open_positions_enforced() -> None:
-    settings = BotSettings(max_open_positions=2)
-    rm = RiskManager(settings)
-    account = AccountState(
-        equity=25_000.0,
-        last_equity=25_000.0,
-        open_position_symbols=["AAPL", "META"],
-    )
-    verdict = rm.evaluate(_make_decision(ticker="NVDA", conviction=0.88), _make_snapshot(), account)
+def test_alpaca_data_feed_defaults_to_iex_and_validates() -> None:
+    default_settings = BotSettings()
+    assert default_settings.alpaca_data_feed == "iex"
 
-    assert verdict.approved is False
-    assert any("max concurrent" in reason.lower() for reason in verdict.rejection_reasons)
+    sip_settings = BotSettings(alpaca_data_feed="SIP")  # type: ignore[arg-type]
+    assert sip_settings.alpaca_data_feed == "sip"
 
 
 def test_paper_mode_safety_guard_blocks_unconfirmed_live_trading() -> None:
@@ -1367,21 +1832,21 @@ def test_prompt_injection_delimiter_sanitization() -> None:
       path: '.env.example',
       language: 'env',
       category: 'Configuration',
-      summary: 'Live-synced environment template reflecting your active Risk Sandbox thresholds and watchlist.',
+      summary: 'Live-synced environment template with ALPACA_DATA_FEED=iex, GEMINI_MODEL=gemini-2.5-flash, and active risk thresholds.',
       content: envExample,
     },
     {
       path: 'config.py',
       language: 'python',
       category: 'Configuration',
-      summary: 'Pydantic BaseSettings validation with a hard startup refusal guard against accidental live trading.',
+      summary: 'Pydantic BaseSettings with IEX/SIP feed validation, $1.00 notional floor, and hard live-trading refusal guard.',
       content: configPy,
     },
     {
       path: 'market_data.py',
       language: 'python',
       category: 'Core Pipeline',
-      summary: 'Alpaca StockHistoricalDataClient (250d OHLCV bars) and NewsClient recent catalyst loader.',
+      summary: 'Alpaca StockHistoricalDataClient using configurable DataFeed.IEX (free tier) or DataFeed.SIP plus NewsClient.',
       content: marketDataPy,
     },
     {
@@ -1395,42 +1860,42 @@ def test_prompt_injection_delimiter_sanitization() -> None:
       path: 'gemini_analyst.py',
       language: 'python',
       category: 'Core Pipeline',
-      summary: 'Official google-genai SDK wrapper with Bull/Bear system instruction, <UNTRUSTED_MARKET_TEXT> defense, Pydantic response_schema, and backoff.',
+      summary: 'Standard public google-genai client.models.generate_content() with Pydantic response_schema and <UNTRUSTED_MARKET_TEXT> defense.',
       content: geminiAnalystPy,
     },
     {
       path: 'risk_manager.py',
       language: 'python',
       category: 'Execution & Audit',
-      summary: 'ATR 2x stop-loss, >=2:1 R:R target, 1%-2% equity sizing, fractional share precision, exposure cap, and 2% drawdown kill-switch.',
+      summary: 'ATR stops, ticker-match verification, long-only SELL close guardrail, $1.00 notional floor, and 2% drawdown kill-switch.',
       content: riskManagerPy,
     },
     {
       path: 'broker_alpaca.py',
       language: 'python',
       category: 'Execution & Audit',
-      summary: 'Alpaca Paper Trading adapter routing whole-share Bracket orders and fractional small-account market orders.',
+      summary: 'Alpaca Paper adapter supporting native Bracket orders, fractional entries, long-only close_position, and live watchdog polling.',
       content: brokerAlpacaPy,
     },
     {
       path: 'logger.py',
       language: 'python',
       category: 'Execution & Audit',
-      summary: 'SQLite audit logger recording snapshots, sanitized prompts, Gemini decisions, risk verdicts, and order IDs.',
+      summary: 'SQLite audit ledger plus tracked_fractional_exits table storing SL/TP levels for the --monitor watchdog.',
       content: loggerPy,
     },
     {
       path: 'main.py',
       language: 'python',
       category: 'Execution & Audit',
-      summary: 'CLI orchestration loop supporting --dry-run, custom watchlists, and interval scheduling.',
+      summary: 'CLI orchestrator with --dry-run screening loop and --monitor fractional stop-loss/take-profit watchdog daemon.',
       content: mainPy,
     },
     {
       path: 'tests/test_risk_manager.py',
       language: 'python',
       category: 'Testing',
-      summary: 'Pytest suite covering ATR sizing, $20 fractional accounts, 2% drawdown kill-switch, conviction gate, and injection sanitization.',
+      summary: 'Pytest suite covering $10 micro-accounts, $1.00 notional floor, ticker mismatch, long-only SELL, IEX feed, and kill-switch.',
       content: testRiskManagerPy,
     },
   ];

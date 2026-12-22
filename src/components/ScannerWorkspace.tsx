@@ -70,7 +70,7 @@ export function ScannerWorkspace({
 
   const verdict: RiskVerdict | null =
     selected && analysis
-      ? evaluateRiskGate(analysis.decision, selected.indicators, config, positions)
+      ? evaluateRiskGate(analysis.decision, selected.indicators, config, positions, selected.ticker)
       : null;
 
   const passingCount = watchlist.filter((w) => w.indicators.preFilterPassed).length;
@@ -721,9 +721,11 @@ export function ScannerWorkspace({
                   <div className="flex items-center justify-between text-xs text-[#94A3B8]">
                     <span>Broker Execution Mode</span>
                     <span className="font-mono text-[#F1F5F9]">
-                      {verdict.orderStyle === 'BRACKET'
-                        ? 'Alpaca Native Bracket Order'
-                        : 'Fractional Market + Tracked SL/TP'}
+                      {verdict.actionIntent === 'CLOSE_LONG'
+                        ? 'Long-Only close_position (No Shorting)'
+                        : verdict.orderStyle === 'BRACKET'
+                          ? 'Alpaca Native Bracket Order'
+                          : 'Fractional Market + Watchdog SL/TP (--monitor)'}
                     </span>
                   </div>
 
@@ -746,12 +748,20 @@ export function ScannerWorkspace({
                         onExecuteOrder(selected.ticker, analysis.decision, verdict);
                       }
                     }}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#10B981] px-4 py-2.5 text-xs font-semibold text-[#090D16] hover:bg-[#34D399] disabled:bg-[#1F2937] disabled:text-[#64748B] disabled:cursor-not-allowed transition-colors cursor-pointer"
+                    className={`w-full inline-flex items-center justify-center gap-2 rounded-md px-4 py-2.5 text-xs font-semibold text-[#090D16] disabled:bg-[#1F2937] disabled:text-[#64748B] disabled:cursor-not-allowed transition-colors cursor-pointer ${
+                      verdict.actionIntent === 'CLOSE_LONG'
+                        ? 'bg-[#F59E0B] hover:bg-[#FBBF24]'
+                        : 'bg-[#10B981] hover:bg-[#34D399]'
+                    }`}
                   >
                     <ArrowUpRight className="h-4 w-4" />
-                    {config.dryRun
-                      ? `Log Dry-Run ${verdict.orderStyle} Order (${verdict.shares} ${selected.ticker})`
-                      : `Submit Paper ${verdict.orderStyle} Order (${verdict.shares} ${selected.ticker})`}
+                    {verdict.actionIntent === 'CLOSE_LONG'
+                      ? config.dryRun
+                        ? `Log Dry-Run Long Close (${verdict.shares} ${selected.ticker})`
+                        : `Close Existing Long Position (${verdict.shares} ${selected.ticker})`
+                      : config.dryRun
+                        ? `Log Dry-Run ${verdict.orderStyle} Order (${verdict.shares} ${selected.ticker})`
+                        : `Submit Paper ${verdict.orderStyle} Order (${verdict.shares} ${selected.ticker})`}
                   </button>
 
                   {orderFeedback && (
