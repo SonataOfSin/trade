@@ -1,0 +1,6 @@
+{
+  "name": "Sentinel Quant",
+  "description": "Institutional paper-trading workbench and exportable Python algorithmic trading bot powered by quantitative filters, ATR risk sizing, and Gemini Bull-vs-Bear catalyst analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
